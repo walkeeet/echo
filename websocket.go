@@ -7,9 +7,11 @@ import (
 	"bufio"
 	"crypto/sha1"
 	"encoding/base64"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net"
 	"net/http"
 	"strings"
@@ -18,32 +20,65 @@ import (
 )
 
 var (
-	ErrWebSocketUpgradeFailed = errors.New("websocket upgrade failed")
-	ErrWebSocketClosed        = errors.New("websocket connection closed")
+	ErrWebSocketUpgradeFailed    = errors.New("websocket upgrade failed")
+	ErrWebSocketClosed           = errors.New("websocket connection closed")
+	ErrWebSocketProtocolViolation = errors.New("websocket protocol violation")
+	ErrWebSocketMessageTooLarge   = errors.New("websocket message too large")
 )
 
 const (
 	webSocketGUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+	maxFrameSize  = math.MaxInt32
 )
 
 type WebSocketMessageType int
 
 const (
-	WebSocketTextMessage   WebSocketMessageType = 1
-	WebSocketBinaryMessage WebSocketMessageType = 2
-	WebSocketCloseMessage  WebSocketMessageType = 8
-	WebSocketPingMessage   WebSocketMessageType = 9
-	WebSocketPongMessage   WebSocketMessageType = 10
+	WebSocketContinuationFrame WebSocketMessageType = 0
+	WebSocketTextMessage       WebSocketMessageType = 1
+	WebSocketBinaryMessage     WebSocketMessageType = 2
+	WebSocketCloseMessage      WebSocketMessageType = 8
+	WebSocketPingMessage       WebSocketMessageType = 9
+	WebSocketPongMessage       WebSocketMessageType = 10
+)
+
+func (mt WebSocketMessageType) IsControl() bool {
+	return mt >= 8
+}
+
+func (mt WebSocketMessageType) IsData() bool {
+	return mt == WebSocketTextMessage || mt == WebSocketBinaryMessage || mt == WebSocketContinuationFrame
+}
+
+type WebSocketCloseCode int
+
+const (
+	CloseNormalClosure       WebSocketCloseCode = 1000
+	CloseGoingAway           WebSocketCloseCode = 1001
+	CloseProtocolError       WebSocketCloseCode = 1002
+	CloseUnsupportedData     WebSocketCloseCode = 1003
+	CloseNoStatusReceived    WebSocketCloseCode = 1005
+	CloseAbnormalClosure     WebSocketCloseCode = 1006
+	CloseInvalidFramePayload WebSocketCloseCode = 1007
+	ClosePolicyViolation     WebSocketCloseCode = 1008
+	CloseMessageTooBig       WebSocketCloseCode = 1009
+	CloseMandatoryExtension  WebSocketCloseCode = 1010
+	CloseInternalServerErr   WebSocketCloseCode = 1011
+	CloseServiceRestart      WebSocketCloseCode = 1012
+	CloseTryAgainLater       WebSocketCloseCode = 1013
+	CloseTLSHandshake        WebSocketCloseCode = 1015
 )
 
 type WebSocketConn interface {
 	ReadMessage() (messageType WebSocketMessageType, p []byte, err error)
 	WriteMessage(messageType WebSocketMessageType, p []byte) error
 	Close() error
+	CloseWithCode(code WebSocketCloseCode, reason string) error
 	SetReadDeadline(t time.Time) error
 	SetWriteDeadline(t time.Time) error
 	RemoteAddr() net.Addr
 	LocalAddr() net.Addr
+	SetReadLimit(limit int64)
 }
 
 type wsConn struct {
@@ -52,14 +87,21 @@ type wsConn struct {
 	writer        *bufio.Writer
 	readDeadline  time.Time
 	writeDeadline time.Time
-	mu            sync.Mutex
+	readLimit     int64
+	readMu        sync.Mutex
+	writeMu       sync.Mutex
+
+	fragmentedMessageType WebSocketMessageType
+	fragmentedBuffer      []byte
+	fragmented            bool
 }
 
 func newWebSocketConn(conn net.Conn, reader *bufio.Reader, writer *bufio.Writer) WebSocketConn {
 	return &wsConn{
-		conn:   conn,
-		reader: reader,
-		writer: writer,
+		conn:      conn,
+		reader:    reader,
+		writer:    writer,
+		readLimit: math.MaxInt64,
 	}
 }
 
@@ -81,11 +123,99 @@ func (w *wsConn) SetWriteDeadline(t time.Time) error {
 	return w.conn.SetWriteDeadline(t)
 }
 
+func (w *wsConn) SetReadLimit(limit int64) {
+	w.readLimit = limit
+}
+
 func (w *wsConn) ReadMessage() (WebSocketMessageType, []byte, error) {
+	w.readMu.Lock()
+	defer w.readMu.Unlock()
+
 	for {
 		header, err := w.readFrameHeader()
 		if err != nil {
 			return 0, nil, err
+		}
+
+		if header.opcode.IsControl() {
+			if !header.fin {
+				w.sendCloseFrame(CloseProtocolError, "control frames must not be fragmented")
+				return 0, nil, ErrWebSocketProtocolViolation
+			}
+
+			if header.length > 125 {
+				w.sendCloseFrame(CloseProtocolError, "control frame payload too large")
+				return 0, nil, ErrWebSocketProtocolViolation
+			}
+
+			payload, err := w.readPayload(header)
+			if err != nil {
+				return 0, nil, err
+			}
+
+			switch header.opcode {
+			case WebSocketPingMessage:
+				if err := w.writePong(payload); err != nil {
+					return 0, nil, err
+				}
+				continue
+
+			case WebSocketPongMessage:
+				continue
+
+			case WebSocketCloseMessage:
+				var code WebSocketCloseCode = CloseNoStatusReceived
+				var reason string
+				if len(payload) >= 2 {
+					code = WebSocketCloseCode(binary.BigEndian.Uint16(payload[:2]))
+					reason = string(payload[2:])
+				}
+
+				if !w.isValidCloseCode(code) {
+					code = CloseProtocolError
+				}
+
+				if !w.isValidClosePayload(code, payload) {
+					w.sendCloseFrame(CloseProtocolError, "invalid close payload")
+					return 0, nil, ErrWebSocketProtocolViolation
+				}
+
+				w.sendCloseFrame(code, reason)
+				return WebSocketCloseMessage, payload, ErrWebSocketClosed
+
+			default:
+				w.sendCloseFrame(CloseProtocolError, "unknown opcode")
+				return 0, nil, ErrWebSocketProtocolViolation
+			}
+		}
+
+		if header.opcode != WebSocketContinuationFrame &&
+			header.opcode != WebSocketTextMessage &&
+			header.opcode != WebSocketBinaryMessage {
+			w.sendCloseFrame(CloseProtocolError, "unknown data opcode")
+			return 0, nil, ErrWebSocketProtocolViolation
+		}
+
+		if header.rsv1 || header.rsv2 || header.rsv3 {
+			w.sendCloseFrame(CloseProtocolError, "reserved bits set")
+			return 0, nil, ErrWebSocketProtocolViolation
+		}
+
+		if header.opcode == WebSocketContinuationFrame {
+			if !w.fragmented {
+				w.sendCloseFrame(CloseProtocolError, "unexpected continuation frame")
+				return 0, nil, ErrWebSocketProtocolViolation
+			}
+		} else {
+			if w.fragmented {
+				w.sendCloseFrame(CloseProtocolError, "expected continuation frame")
+				return 0, nil, ErrWebSocketProtocolViolation
+			}
+		}
+
+		if header.length > w.readLimit {
+			w.sendCloseFrame(CloseMessageTooBig, "message too large")
+			return 0, nil, ErrWebSocketMessageTooLarge
 		}
 
 		payload, err := w.readPayload(header)
@@ -93,27 +223,54 @@ func (w *wsConn) ReadMessage() (WebSocketMessageType, []byte, error) {
 			return 0, nil, err
 		}
 
-		switch header.opcode {
-		case WebSocketTextMessage, WebSocketBinaryMessage:
-			return header.opcode, payload, nil
-		case WebSocketCloseMessage:
-			return WebSocketCloseMessage, payload, ErrWebSocketClosed
-		case WebSocketPingMessage:
-			if err := w.WriteMessage(WebSocketPongMessage, payload); err != nil {
-				return 0, nil, err
+		if header.fin {
+			if w.fragmented {
+				w.fragmentedBuffer = append(w.fragmentedBuffer, payload...)
+				msgType := w.fragmentedMessageType
+				msgData := w.fragmentedBuffer
+
+				w.fragmentedMessageType = 0
+				w.fragmentedBuffer = nil
+				w.fragmented = false
+
+				return msgType, msgData, nil
+			} else {
+				return header.opcode, payload, nil
 			}
-		case WebSocketPongMessage:
-		default:
-			if header.fin {
-				continue
+		} else {
+			if !w.fragmented {
+				w.fragmentedMessageType = header.opcode
+				w.fragmentedBuffer = payload
+				w.fragmented = true
+			} else {
+				newLen := int64(len(w.fragmentedBuffer)) + int64(len(payload))
+				if newLen > w.readLimit {
+					w.sendCloseFrame(CloseMessageTooBig, "message too large")
+					return 0, nil, ErrWebSocketMessageTooLarge
+				}
+				w.fragmentedBuffer = append(w.fragmentedBuffer, payload...)
 			}
+
+			continue
 		}
 	}
 }
 
 func (w *wsConn) WriteMessage(messageType WebSocketMessageType, p []byte) error {
-	w.mu.Lock()
-	defer w.mu.Unlock()
+	w.writeMu.Lock()
+	defer w.writeMu.Unlock()
+
+	if messageType != WebSocketTextMessage &&
+		messageType != WebSocketBinaryMessage &&
+		messageType != WebSocketCloseMessage &&
+		messageType != WebSocketPingMessage &&
+		messageType != WebSocketPongMessage {
+		return errors.New("websocket: invalid message type")
+	}
+
+	if messageType.IsControl() && len(p) > 125 {
+		return errors.New("websocket: control frame too large")
+	}
 
 	if !w.writeDeadline.IsZero() {
 		if err := w.conn.SetWriteDeadline(w.writeDeadline); err != nil {
@@ -128,7 +285,10 @@ func (w *wsConn) WriteMessage(messageType WebSocketMessageType, p []byte) error 
 		fin:     true,
 		opcode:  messageType,
 		mask:    false,
-		length:  len(p),
+		length:  int64(len(p)),
+		rsv1:    false,
+		rsv2:    false,
+		rsv3:    false,
 	}
 
 	if err := w.writeFrameHeader(header); err != nil {
@@ -145,14 +305,102 @@ func (w *wsConn) WriteMessage(messageType WebSocketMessageType, p []byte) error 
 }
 
 func (w *wsConn) Close() error {
+	w.sendCloseFrame(CloseNormalClosure, "")
 	return w.conn.Close()
+}
+
+func (w *wsConn) CloseWithCode(code WebSocketCloseCode, reason string) error {
+	w.sendCloseFrame(code, reason)
+	return w.conn.Close()
+}
+
+func (w *wsConn) writePong(p []byte) error {
+	w.writeMu.Lock()
+	defer w.writeMu.Unlock()
+
+	if !w.writeDeadline.IsZero() {
+		if err := w.conn.SetWriteDeadline(w.writeDeadline); err != nil {
+			return err
+		}
+		defer func() {
+			_ = w.conn.SetWriteDeadline(time.Time{})
+		}()
+	}
+
+	header := wsFrameHeader{
+		fin:     true,
+		opcode:  WebSocketPongMessage,
+		mask:    false,
+		length:  int64(len(p)),
+		rsv1:    false,
+		rsv2:    false,
+		rsv3:    false,
+	}
+
+	if err := w.writeFrameHeader(header); err != nil {
+		return err
+	}
+
+	if len(p) > 0 {
+		if _, err := w.writer.Write(p); err != nil {
+			return err
+		}
+	}
+
+	return w.writer.Flush()
+}
+
+func (w *wsConn) sendCloseFrame(code WebSocketCloseCode, reason string) error {
+	w.writeMu.Lock()
+	defer w.writeMu.Unlock()
+
+	var payload []byte
+	if code != CloseNoStatusReceived {
+		payload = make([]byte, 2+len(reason))
+		binary.BigEndian.PutUint16(payload[:2], uint16(code))
+		copy(payload[2:], reason)
+	}
+
+	if !w.writeDeadline.IsZero() {
+		if err := w.conn.SetWriteDeadline(w.writeDeadline); err != nil {
+			return err
+		}
+		defer func() {
+			_ = w.conn.SetWriteDeadline(time.Time{})
+		}()
+	}
+
+	header := wsFrameHeader{
+		fin:     true,
+		opcode:  WebSocketCloseMessage,
+		mask:    false,
+		length:  int64(len(payload)),
+		rsv1:    false,
+		rsv2:    false,
+		rsv3:    false,
+	}
+
+	if err := w.writeFrameHeader(header); err != nil {
+		return err
+	}
+
+	if len(payload) > 0 {
+		if _, err := w.writer.Write(payload); err != nil {
+			return err
+		}
+	}
+
+	return w.writer.Flush()
 }
 
 type wsFrameHeader struct {
 	fin     bool
+	rsv1    bool
+	rsv2    bool
+	rsv3    bool
 	opcode  WebSocketMessageType
 	mask    bool
-	length  int
+	length  int64
 	maskKey [4]byte
 }
 
@@ -169,26 +417,33 @@ func (w *wsConn) readFrameHeader() (wsFrameHeader, error) {
 
 	header := wsFrameHeader{
 		fin:    (firstByte & 0x80) != 0,
+		rsv1:   (firstByte & 0x40) != 0,
+		rsv2:   (firstByte & 0x20) != 0,
+		rsv3:   (firstByte & 0x10) != 0,
 		opcode: WebSocketMessageType(firstByte & 0x0F),
 		mask:   (secondByte & 0x80) != 0,
 	}
 
-	length := int(secondByte & 0x7F)
-	switch length {
+	lengthByte := int(secondByte & 0x7F)
+	switch lengthByte {
 	case 126:
 		buf := make([]byte, 2)
 		if _, err := io.ReadFull(w.reader, buf); err != nil {
 			return wsFrameHeader{}, err
 		}
-		header.length = int(buf[0])<<8 | int(buf[1])
+		header.length = int64(binary.BigEndian.Uint16(buf))
 	case 127:
 		buf := make([]byte, 8)
 		if _, err := io.ReadFull(w.reader, buf); err != nil {
 			return wsFrameHeader{}, err
 		}
-		header.length = int(buf[4])<<24 | int(buf[5])<<16 | int(buf[6])<<8 | int(buf[7])
+		length := binary.BigEndian.Uint64(buf)
+		if length > uint64(maxFrameSize) {
+			return wsFrameHeader{}, ErrWebSocketMessageTooLarge
+		}
+		header.length = int64(length)
 	default:
-		header.length = length
+		header.length = int64(lengthByte)
 	}
 
 	if header.mask {
@@ -205,7 +460,7 @@ func (w *wsConn) readPayload(header wsFrameHeader) ([]byte, error) {
 		return nil, nil
 	}
 
-	payload := make([]byte, header.length)
+	payload := make([]byte, int(header.length))
 	if _, err := io.ReadFull(w.reader, payload); err != nil {
 		return nil, err
 	}
@@ -223,6 +478,15 @@ func (w *wsConn) writeFrameHeader(header wsFrameHeader) error {
 	firstByte := byte(0)
 	if header.fin {
 		firstByte |= 0x80
+	}
+	if header.rsv1 {
+		firstByte |= 0x40
+	}
+	if header.rsv2 {
+		firstByte |= 0x20
+	}
+	if header.rsv3 {
+		firstByte |= 0x10
 	}
 	firstByte |= byte(header.opcode)
 	if err := w.writer.WriteByte(firstByte); err != nil {
@@ -245,10 +509,9 @@ func (w *wsConn) writeFrameHeader(header wsFrameHeader) error {
 		if err := w.writer.WriteByte(secondByte); err != nil {
 			return err
 		}
-		if err := w.writer.WriteByte(byte(header.length >> 8)); err != nil {
-			return err
-		}
-		if err := w.writer.WriteByte(byte(header.length)); err != nil {
+		lenBuf := make([]byte, 2)
+		binary.BigEndian.PutUint16(lenBuf, uint16(header.length))
+		if _, err := w.writer.Write(lenBuf); err != nil {
 			return err
 		}
 	default:
@@ -256,21 +519,9 @@ func (w *wsConn) writeFrameHeader(header wsFrameHeader) error {
 		if err := w.writer.WriteByte(secondByte); err != nil {
 			return err
 		}
-		for i := 0; i < 4; i++ {
-			if err := w.writer.WriteByte(0); err != nil {
-				return err
-			}
-		}
-		if err := w.writer.WriteByte(byte(header.length >> 24)); err != nil {
-			return err
-		}
-		if err := w.writer.WriteByte(byte(header.length >> 16)); err != nil {
-			return err
-		}
-		if err := w.writer.WriteByte(byte(header.length >> 8)); err != nil {
-			return err
-		}
-		if err := w.writer.WriteByte(byte(header.length)); err != nil {
+		lenBuf := make([]byte, 8)
+		binary.BigEndian.PutUint64(lenBuf, uint64(header.length))
+		if _, err := w.writer.Write(lenBuf); err != nil {
 			return err
 		}
 	}
@@ -284,6 +535,45 @@ func (w *wsConn) writeFrameHeader(header wsFrameHeader) error {
 	return nil
 }
 
+func (w *wsConn) isValidCloseCode(code WebSocketCloseCode) bool {
+	if code >= 3000 && code <= 4999 {
+		return true
+	}
+
+	switch code {
+	case CloseNormalClosure,
+		CloseGoingAway,
+		CloseProtocolError,
+		CloseUnsupportedData,
+		CloseNoStatusReceived,
+		CloseAbnormalClosure,
+		CloseInvalidFramePayload,
+		ClosePolicyViolation,
+		CloseMessageTooBig,
+		CloseMandatoryExtension,
+		CloseInternalServerErr,
+		CloseServiceRestart,
+		CloseTryAgainLater,
+		CloseTLSHandshake:
+		return true
+	default:
+		return false
+	}
+}
+
+func (w *wsConn) isValidClosePayload(code WebSocketCloseCode, payload []byte) bool {
+	if len(payload) == 0 {
+		return true
+	}
+	if len(payload) == 1 {
+		return false
+	}
+	if len(payload) > 125 {
+		return false
+	}
+	return true
+}
+
 type WebSocketUpgrader struct {
 	HandshakeTimeout time.Duration
 	ReadBufferSize   int
@@ -294,8 +584,8 @@ type WebSocketUpgrader struct {
 }
 
 var DefaultWebSocketUpgrader = &WebSocketUpgrader{
-	ReadBufferSize:  1024,
-	WriteBufferSize: 1024,
+	ReadBufferSize:  4096,
+	WriteBufferSize: 4096,
 }
 
 func (u *WebSocketUpgrader) Upgrade(c *Context) (WebSocketConn, error) {
