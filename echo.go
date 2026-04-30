@@ -100,6 +100,10 @@ type Echo struct {
 
 	// formParseMaxMemory is passed to Context for multipart form parsing (See http.Request.ParseMultipartForm)
 	formParseMaxMemory int64
+
+	// grpcServer is the gRPC server instance registered with Echo.
+	// When set, gRPC requests will be automatically routed to this server.
+	grpcServer GRPCServer
 }
 
 // JSONSerializer is the interface that encodes and decodes JSON to and from interfaces.
@@ -693,6 +697,10 @@ func (e *Echo) ReleaseContext(c *Context) {
 
 // ServeHTTP implements `http.Handler` interface, which serves HTTP requests.
 func (e *Echo) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	if e.grpcServer != nil && isGRPCRequest(r) {
+		e.grpcServer.ServeHTTP(w, r)
+		return
+	}
 	e.serveHTTPFunc(w, r)
 }
 
