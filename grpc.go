@@ -13,9 +13,69 @@ var (
 	ErrGRPCNotRegistered = NewHTTPError(http.StatusInternalServerError, "gRPC server not registered")
 )
 
-const (
-	grpcContentType = "application/grpc"
-)
+var grpcContentTypes = []string{
+	"application/grpc",
+	"application/grpc+proto",
+	"application/grpc+json",
+	"application/grpc-web",
+	"application/grpc-web+proto",
+	"application/grpc-web+json",
+	"application/grpc-web-text",
+	"application/grpc-web-text+proto",
+	"application/grpc-web-text+json",
+}
+
+var grpcWebContentTypes = map[string]bool{
+	"application/grpc-web":           true,
+	"application/grpc-web+proto":     true,
+	"application/grpc-web+json":      true,
+	"application/grpc-web-text":      true,
+	"application/grpc-web-text+proto": true,
+	"application/grpc-web-text+json":  true,
+}
+
+func isGRPCContentType(contentType string) bool {
+	for _, ct := range grpcContentTypes {
+		if strings.HasPrefix(contentType, ct) {
+			nextIdx := len(ct)
+			if nextIdx >= len(contentType) {
+				return true
+			}
+			nextChar := contentType[nextIdx]
+			if nextChar == '+' || nextChar == ';' || nextChar == ' ' {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func isGRPCWebContentType(contentType string) bool {
+	for ct := range grpcWebContentTypes {
+		if strings.HasPrefix(contentType, ct) {
+			nextIdx := len(ct)
+			if nextIdx >= len(contentType) {
+				return true
+			}
+			nextChar := contentType[nextIdx]
+			if nextChar == '+' || nextChar == ';' || nextChar == ' ' {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func isGRPCRequest(r *http.Request) bool {
+	contentType := r.Header.Get(HeaderContentType)
+	if !isGRPCContentType(contentType) {
+		return false
+	}
+	if isGRPCWebContentType(contentType) {
+		return true
+	}
+	return r.ProtoMajor == 2
+}
 
 type GRPCServer interface {
 	ServeHTTP(w http.ResponseWriter, r *http.Request)
@@ -34,9 +94,19 @@ func (g *grpcHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	g.echo.ServeHTTP(w, r)
 }
 
-func isGRPCRequest(r *http.Request) bool {
-	contentType := r.Header.Get(HeaderContentType)
-	return r.ProtoMajor == 2 && strings.HasPrefix(contentType, grpcContentType)
+func (e *Echo) RegisterGRPCServer(grpcServer GRPCServer) {
+	e.grpcServer = grpcServer
+}
+
+func (e *Echo) GRPCServer() GRPCServer {
+	return e.grpcServer
+}
+
+func (e *Echo) WrapGRPCServer(grpcServer GRPCServer) http.Handler {
+	return &grpcHandler{
+		echo:       e,
+		grpcServer: grpcServer,
+	}
 }
 
 func (c *Context) IsGRPC() bool {
@@ -45,13 +115,6 @@ func (c *Context) IsGRPC() bool {
 
 type GRPCConfig struct {
 	GRPCServer GRPCServer
-}
-
-func (e *Echo) WrapGRPCServer(grpcServer GRPCServer) http.Handler {
-	return &grpcHandler{
-		echo:       e,
-		grpcServer: grpcServer,
-	}
 }
 
 type GRPCHandlerFunc func(c *Context) error
@@ -102,6 +165,14 @@ func (c *Context) GRPCMessageEncoding() string {
 	return c.request.Header.Get("grpc-message-type")
 }
 
+func (c *Context) GRPCMessageType() string {
+	return c.request.Header.Get("grpc-message-type")
+}
+
+func (c *Context) GRPCTimeout() string {
+	return c.request.Header.Get("grpc-timeout")
+}
+
 func (c *Context) SetGRPCStatus(code string) {
 	c.response.Header().Set("grpc-status", code)
 }
@@ -116,6 +187,10 @@ func (c *Context) SetGRPCContentType(ct string) {
 
 func (c *Context) SetGRPCEncoding(enc string) {
 	c.response.Header().Set("grpc-encoding", enc)
+}
+
+func (c *Context) SetGRPCAcceptEncoding(enc string) {
+	c.response.Header().Set("grpc-accept-encoding", enc)
 }
 
 type GRPCError struct {

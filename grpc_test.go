@@ -364,3 +364,225 @@ func TestErrGRPCNotRegistered(t *testing.T) {
 	assert.NotNil(t, ErrGRPCNotRegistered)
 	assert.Contains(t, ErrGRPCNotRegistered.Error(), "gRPC server not registered")
 }
+
+func TestRegisterGRPCServer(t *testing.T) {
+	e := New()
+	mockGRPC := &mockGRPCServer{}
+
+	assert.Nil(t, e.GRPCServer())
+
+	e.RegisterGRPCServer(mockGRPC)
+
+	assert.NotNil(t, e.GRPCServer())
+	assert.Equal(t, mockGRPC, e.GRPCServer())
+}
+
+func TestGRPCServer_ServeHTTP_GRPC(t *testing.T) {
+	e := New()
+	e.GET("/", func(c *Context) error {
+		return c.String(http.StatusOK, "echo")
+	})
+
+	mockGRPC := &mockGRPCServer{}
+	e.RegisterGRPCServer(mockGRPC)
+
+	req := &http.Request{
+		Method:     http.MethodPost,
+		ProtoMajor: 2,
+		URL: &url.URL{
+			Path: "/service/Method",
+		},
+		Header: http.Header{
+			HeaderContentType: {"application/grpc"},
+		},
+	}
+	rec := httptest.NewRecorder()
+
+	e.ServeHTTP(rec, req)
+
+	assert.True(t, mockGRPC.serveHTTPCalled)
+}
+
+func TestGRPCServer_ServeHTTP_GRPCWeb(t *testing.T) {
+	e := New()
+	e.GET("/", func(c *Context) error {
+		return c.String(http.StatusOK, "echo")
+	})
+
+	mockGRPC := &mockGRPCServer{}
+	e.RegisterGRPCServer(mockGRPC)
+
+	req := httptest.NewRequest(http.MethodPost, "/service/Method", nil)
+	req.Header.Set(HeaderContentType, "application/grpc-web")
+	rec := httptest.NewRecorder()
+
+	e.ServeHTTP(rec, req)
+
+	assert.True(t, mockGRPC.serveHTTPCalled)
+}
+
+func TestGRPCServer_ServeHTTP_NonGRPC(t *testing.T) {
+	e := New()
+	e.GET("/", func(c *Context) error {
+		return c.String(http.StatusOK, "echo response")
+	})
+
+	mockGRPC := &mockGRPCServer{}
+	e.RegisterGRPCServer(mockGRPC)
+
+	req := httptest.NewRequest(http.MethodGet, "/", nil)
+	rec := httptest.NewRecorder()
+
+	e.ServeHTTP(rec, req)
+
+	assert.False(t, mockGRPC.serveHTTPCalled)
+	assert.Equal(t, http.StatusOK, rec.Code)
+	assert.Equal(t, "echo response", rec.Body.String())
+}
+
+func TestGRPCServer_ServeHTTP_NoGRPCServer(t *testing.T) {
+	e := New()
+	e.GET("/", func(c *Context) error {
+		return c.String(http.StatusOK, "echo response")
+	})
+
+	req := httptest.NewRequest(http.MethodPost, "/service/Method", nil)
+	req.Header.Set(HeaderContentType, "application/grpc-web")
+	rec := httptest.NewRecorder()
+
+	e.ServeHTTP(rec, req)
+
+	assert.Equal(t, http.StatusNotFound, rec.Code)
+}
+
+func TestIsGRPC_AllContentTypes(t *testing.T) {
+	t.Run("standard gRPC (requires HTTP/2)", func(t *testing.T) {
+		standardGRPCTypes := []string{
+			"application/grpc",
+			"application/grpc+proto",
+			"application/grpc+json",
+		}
+
+		for _, ct := range standardGRPCTypes {
+			t.Run(ct, func(t *testing.T) {
+				req := &http.Request{
+					ProtoMajor: 2,
+					Header: http.Header{
+						HeaderContentType: {ct},
+					},
+				}
+				c := &Context{request: req}
+				assert.True(t, c.IsGRPC())
+			})
+		}
+	})
+
+	t.Run("gRPC-web (works on HTTP/1.1)", func(t *testing.T) {
+		grpcWebTypes := []string{
+			"application/grpc-web",
+			"application/grpc-web+proto",
+			"application/grpc-web+json",
+			"application/grpc-web-text",
+			"application/grpc-web-text+proto",
+			"application/grpc-web-text+json",
+		}
+
+		for _, ct := range grpcWebTypes {
+			t.Run(ct, func(t *testing.T) {
+				req := &http.Request{
+					Header: http.Header{
+						HeaderContentType: {ct},
+					},
+				}
+				c := &Context{request: req}
+				assert.True(t, c.IsGRPC())
+			})
+		}
+	})
+}
+
+func TestIsGRPC_WithPrefix(t *testing.T) {
+	tests := []struct {
+		name        string
+		contentType string
+		protoMajor  int
+		expected    bool
+	}{
+		{
+			name:        "application/grpc with charset (HTTP/2)",
+			contentType: "application/grpc; charset=utf-8",
+			protoMajor:  2,
+			expected:    true,
+		},
+		{
+			name:        "application/grpc with charset (HTTP/1.1)",
+			contentType: "application/grpc; charset=utf-8",
+			protoMajor:  1,
+			expected:    false,
+		},
+		{
+			name:        "application/grpc-proto (not valid)",
+			contentType: "application/grpc-proto",
+			protoMajor:  2,
+			expected:    false,
+		},
+		{
+			name:        "application/json",
+			contentType: "application/json",
+			protoMajor:  2,
+			expected:    false,
+		},
+		{
+			name:        "application/grpc-web with charset (HTTP/1.1)",
+			contentType: "application/grpc-web; charset=utf-8",
+			protoMajor:  1,
+			expected:    true,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			req := &http.Request{
+				ProtoMajor: tt.protoMajor,
+				Header: http.Header{
+					HeaderContentType: {tt.contentType},
+				},
+			}
+			c := &Context{request: req}
+			assert.Equal(t, tt.expected, c.IsGRPC())
+		})
+	}
+}
+
+func TestGRPCTimeout(t *testing.T) {
+	e := New()
+	req := httptest.NewRequest(http.MethodPost, "/service/Method", nil)
+	req.Header.Set("grpc-timeout", "10S")
+
+	rec := httptest.NewRecorder()
+	c := e.NewContext(req, rec)
+
+	assert.Equal(t, "10S", c.GRPCTimeout())
+}
+
+func TestGRPCMessageType(t *testing.T) {
+	e := New()
+	req := httptest.NewRequest(http.MethodPost, "/service/Method", nil)
+	req.Header.Set("grpc-message-type", "example.Message")
+
+	rec := httptest.NewRecorder()
+	c := e.NewContext(req, rec)
+
+	assert.Equal(t, "example.Message", c.GRPCMessageType())
+}
+
+func TestSetGRPCAcceptEncoding(t *testing.T) {
+	e := New()
+	req := httptest.NewRequest(http.MethodPost, "/", nil)
+	rec := httptest.NewRecorder()
+
+	c := e.NewContext(req, rec)
+	c.SetGRPCAcceptEncoding("gzip, deflate")
+
+	assert.Equal(t, "gzip, deflate", rec.Header().Get("grpc-accept-encoding"))
+}
